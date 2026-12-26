@@ -266,6 +266,20 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+# Dual boot: the macOS root and Data live in their own GPT partition "unixnu"; "userdata" stays Android's.
+python3 - "$DEVICE/drivers/ShengUfs/RootLayout.h" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+stock, dual = ('static const char wanted[] = "%s";' % name for name in ('userdata', 'unixnu'))
+source = path.read_text()
+if source.count(stock) == 1 and dual not in source:
+    path.write_text(source.replace(stock, dual))
+elif source.count(dual) != 1 or stock in source:
+    sys.exit(f'error: unexpected root partition lookup in {path}')
+print('dual boot: ShengUfs root partition is "unixnu"')
+PY
+
 # Prepare Ath12kWifi upstream Linux driver sources when Wi-Fi is enabled.
 WIFI_FETCH="$DEVICE/drivers/Ath12kWifi/tools/fetch-sources.py"
 if [ "$NO_DEPS" = 0 ] && [ -f "$WIFI_FETCH" ]; then
