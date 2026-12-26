@@ -142,6 +142,15 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: unlock the software keybag with the login password
+        run: |
+          # UniXNU/AppleKeyStoreState#10 up to f8e849a, the revision its author ran on a sheng with v1.0.0.
+          # Without it the data protection keychain stays locked and Apple Account cannot store its token.
+          driver=UniXNU/drivers/AppleKeyStoreState
+          test "$(git -C "$driver" rev-parse HEAD)" = f08daaacce161c5eb462c5fc29fc3aded248e1a9
+          git -C "$driver" apply "$PWD/device/.github/patches/aks-login-unlock.patch"
+          git -C "$driver" diff --stat
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -306,32 +315,34 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
-      - uses: actions/cache/save@v4
-        if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+      - name: encrypt images
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          set -o pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::Set the ARTIFACT_KEY secret first"; exit 1; }
+          grep -q 'wanted\[\] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
+          git -C UniXNU/drivers/AppleKeyStoreState diff --quiet && { echo "::error::the keybag fix was reverted during the build"; exit 1; }
+          mkdir images
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" \
+             "$WORK_DIR/package.manifest.json" "$WORK_DIR/runtime/data.dbr" "$WORK_DIR/runtime/inputs.json" images/
+          (cd images && shasum -a 256 * > SHA256SUMS)
+          tar -czf - images | "$(brew --prefix openssl@3)/bin/openssl" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -pass env:ARTIFACT_KEY -out images.tar.gz.enc
+          ls -l images.tar.gz.enc
 
-      - name: installation seed backup
-        if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-
-      - name: images
-        uses: actions/upload-artifact@v4
-        with:
-          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
+          name: images-encrypted
           retention-days: 1
           if-no-files-found: error
+          path: images.tar.gz.enc
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          retention-days: 1
           path: |
-            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
-            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
-            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
-            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+            UniXNU/out/sheng/*/*/logs/*.log
